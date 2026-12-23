@@ -170,14 +170,22 @@ pub fn spawn_watcher(st: Arc<AppState>) {
 
 async fn watch_once(st: &AppState) -> Result<()> {
     // `wl-paste --watch` runs the command on every clipboard change (and once at start).
-    let mut child = Command::new("wl-paste")
-        .args(["--watch", "echo", "changed"])
+    let mut cmd = Command::new("wl-paste");
+    cmd.args(["--watch", "echo", "changed"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .context("couldn't run wl-paste --watch")?;
+        .kill_on_drop(true);
+    // kill_on_drop doesn't run when vulcand exits (tray Quit, SIGTERM), and the service keeps
+    // stray processes alive (KillMode=process), so have the kernel end the watcher with us.
+    // SAFETY: prctl is async-signal-safe and touches no memory of ours.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().context("couldn't run wl-paste --watch")?;
     let mut lines = BufReader::new(child.stdout.take().context("wl-paste stdout")?).lines();
     while lines.next_line().await?.is_some() {
         let Ok(Some(clip)) = read().await else { continue };
